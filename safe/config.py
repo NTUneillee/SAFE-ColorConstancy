@@ -11,7 +11,6 @@ PIXELS_ON_GPU = os.environ.get('SAFE_PIXELS_ON_GPU', '1') == '1'
 
 SIZE = 512                 # images are resized to SIZE x SIZE
 SCALES = (2, 4, 8)         # tile grids; candidates = full image + 4 + 16 + 64 tiles
-SEEDS = (200, 201, 202)
 N_FOLDS, FOLD_SEED = 3, 42
 
 HIDDEN, LAYERS = 80, 7

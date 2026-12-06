@@ -1,4 +1,4 @@
-"""SAFE model: colour axis (LCS), per-candidate estimator, SRM-E routing, confidence pooling."""
+"""SAFE model: colour axis (LCS), per-candidate estimator, scene reading module (SRM) routing, confidence pooling."""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -16,7 +16,8 @@ class CoarseLCS(nn.Module):
         self.raw_logits_global = nn.Parameter(torch.zeros(3))
         self.fc1 = nn.Linear(8, 16)
         self.fc2 = nn.Linear(16, 3)
-        nn.init.zeros_(self.fc2.weight); nn.init.zeros_(self.fc2.bias)
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
 
     def forward(self, scene, pixels=None):
         return F.softmax((self.raw_logits_global + self.fc2(F.gelu(self.fc1(scene)))) / self.tau, dim=-1)
@@ -34,7 +35,8 @@ class LCSPredictor(nn.Module):
         self.mlp = nn.Sequential(nn.Linear(40, 64), nn.GELU(), nn.Linear(64, 64), nn.GELU(), nn.Linear(64, 3))
         for m in self.mlp:
             if isinstance(m, nn.Linear):
-                nn.init.kaiming_normal_(m.weight, nonlinearity='relu'); nn.init.zeros_(m.bias)
+                nn.init.kaiming_normal_(m.weight, nonlinearity='relu')
+                nn.init.zeros_(m.bias)
         self.global_logits = nn.Parameter(torch.zeros(3))
 
     def forward(self, scene, pixels):
@@ -55,7 +57,7 @@ def usable(tiles):
 
 
 def _finite_grad(t):
-    """Zero the non-finite gradients arriving at t: a constant tile has an undefined feature gradient."""
+    """Zero the non-finite gradients arriving at t: a constant tile or image has an undefined feature gradient."""
     if t.requires_grad:
         t.register_hook(lambda g: torch.nan_to_num(g, nan=0.0, posinf=0.0, neginf=0.0))
     return t
@@ -143,23 +145,32 @@ class SAFE(nn.Module):
         legacy = nn.Linear
         if stage == 1:
             self.lcs = CoarseLCS(LCS_TAU[1])
-        legacy(4, 4); legacy(4, 24); legacy(28, HIDDEN)
+        legacy(4, 4)
+        legacy(4, 24)
+        legacy(28, HIDDEN)
         self.norm0 = nn.LayerNorm(HIDDEN)
-        self.blocks = nn.ModuleList(nn.Sequential(nn.Linear(HIDDEN, HIDDEN), nn.GELU(), nn.LayerNorm(HIDDEN), nn.Dropout(dropout))
-                                    for _ in range(LAYERS))
+        self.blocks = nn.ModuleList(
+            nn.Sequential(nn.Linear(HIDDEN, HIDDEN), nn.GELU(), nn.LayerNorm(HIDDEN), nn.Dropout(dropout))
+            for _ in range(LAYERS))
         self.output = nn.Linear(HIDDEN, 3)
         if stage == 1:
-            legacy(28, 16); refine_out = nn.Linear(16, 3); legacy(16, 16); legacy(16, 48)
+            legacy(28, 16)
+            refine_out = nn.Linear(16, 3)
+            legacy(16, 16)
+            legacy(16, 48)
         self.input_proj = nn.Linear(24, HIDDEN)
         if stage == 1:
             self.refine = nn.Sequential(nn.Linear(24, 16), nn.GELU(), refine_out)
             self.refine_alpha = nn.Parameter(torch.full((1,), 0.1))
         # confidence head on [candidate hidden state, candidate gate]; zero-init = uniform pooling
         self.conf = nn.Sequential(nn.Linear(HIDDEN + 4, 16), nn.GELU(), nn.Linear(16, 1))
-        nn.init.zeros_(self.conf[2].weight); nn.init.zeros_(self.conf[2].bias)
+        nn.init.zeros_(self.conf[2].weight)
+        nn.init.zeros_(self.conf[2].bias)
         self.conf_logT = nn.Parameter(torch.zeros(()))
-        # SRM-E: 10 scalars (zeros = identity) and the standardisers of its descriptors
-        self.srm_theta = nn.Parameter(torch.zeros(3)); self.srm_b = nn.Parameter(torch.zeros(3)); self.srm_a = nn.Parameter(torch.zeros(4))
+        # SRM: 10 scalars (zeros = identity) and the standardisers of its descriptors
+        self.srm_theta = nn.Parameter(torch.zeros(3))
+        self.srm_b = nn.Parameter(torch.zeros(3))
+        self.srm_a = nn.Parameter(torch.zeros(4))
         for name, v in (('srm_z_mu', torch.zeros(3)), ('srm_z_sd', torch.ones(3)), ('srm_m_mu', torch.zeros(3)),
                         ('srm_m_sd', torch.ones(3)), ('srm_n', torch.zeros(()))):
             self.register_buffer(name, v)
@@ -179,9 +190,9 @@ class SAFE(nn.Module):
 
     def forward(self, px, routing, gate, spec):
         """px (B,3,H,W), routing (B,8), gate (B,85,4), spec (B,85,2); candidate 0 is the full image.
-        Returns dict(pred (B,3), alpha (B,85), cands (B,85,3) unit estimates before SRM-E, mask (B,85), w (B,3))."""
+        Returns dict(pred (B,3), alpha (B,85), cands (B,85,3) unit estimates before SRM, mask (B,85), w (B,3))."""
         B = px.size(0)
-        w = self.lcs(routing, px)
+        w = _finite_grad(self.lcs(routing, px))      # a constant image must not poison the LCS
 
         def full():
             e, h = self.estimate(illum_features(px, spec[:, 0], w))
@@ -192,7 +203,8 @@ class SAFE(nn.Module):
             for s in SCALES:
                 n = s * s
                 t = split_tiles(px, s)
-                feats.append(illum_features(t, spec[:, off:off + n].reshape(B * n, 2), _finite_grad(w.repeat_interleave(n, 0))).view(B, n, -1))
+                feats.append(illum_features(t, spec[:, off:off + n].reshape(B * n, 2),
+                                            _finite_grad(w.repeat_interleave(n, 0))).view(B, n, -1))
                 mask.append(usable(t).view(B, n))
                 off += n
             feats = torch.cat(feats, 1)
@@ -237,7 +249,8 @@ class SAFE(nn.Module):
         """The first training batch sets the statistics, later batches update an EMA (momentum 0.05)."""
         mom = 1.0 if float(self.srm_n) == 0 else 0.05
         for mu, sd, x in ((self.srm_z_mu, self.srm_z_sd, z), (self.srm_m_mu, self.srm_m_sd, m)):
-            mu.lerp_(x.mean(0), mom); sd.lerp_(x.std(0, unbiased=False) + 1e-9, mom)
+            mu.lerp_(x.mean(0), mom)
+            sd.lerp_(x.std(0, unbiased=False) + 1e-9, mom)
         self.srm_n += 1
 
 

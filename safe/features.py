@@ -1,7 +1,10 @@
 """SAFE features.
 
 * `scene_descriptors`  static, fixed-axis descriptors of one image or tile (CPU; cached by prepare_data.py).
-* `illum_features`     the 24-D illuminant features under a colour axis w (batched, differentiable in w; GPU).
+* `illum_features`     the 24-D illuminant features under a colour axis w (batched, differentiable in w; any device).
+
+Names: LCS = learned color space, the colour axis w.  `routing` = 8-D full-image descriptor, the LCS input;
+`gate` = 4-D descriptor of a candidate, read by the confidence head; `spec` = 2-D specular log-chroma of a candidate.
 
 Summation order decides the last float bit: the operation order inside both is kept so that training
 reproduces the released checkpoints bit for bit.  Do not "simplify" the arithmetic.
@@ -47,8 +50,11 @@ def scene_descriptors(chw):
     return gate, _specular(vp).numpy(), stats
 
 
+def _log_ratio(a, g):
+    return torch.log(a / (g + EPS) + EPS)
+
+
 def _specular(vp):
-    log_ratio = lambda a, g: torch.log(a / (g + EPS) + EPS)
     intensity = vp.sum(-1)
     pmax = vp.max(-1).values
     saturation = (pmax - vp.min(-1).values) / (pmax + EPS)
@@ -59,9 +65,9 @@ def _specular(vp):
         mask[top] = saturation[top] <= torch.quantile(saturation[top], 0.3)
         if int(mask.sum()) < 3:  # fallback 2: mean RGB
             m = vp.mean(0)
-            return torch.stack([log_ratio(m[0], m[1]), log_ratio(m[2], m[1])])
+            return torch.stack([_log_ratio(m[0], m[1]), _log_ratio(m[2], m[1])])
     sp = vp[mask]
-    return torch.stack([log_ratio(sp[:, 0], sp[:, 1]).mean(), log_ratio(sp[:, 2], sp[:, 1]).mean()])
+    return torch.stack([_log_ratio(sp[:, 0], sp[:, 1]).mean(), _log_ratio(sp[:, 2], sp[:, 1]).mean()])
 
 
 def to_chw(hwc):
@@ -76,7 +82,8 @@ def tile_descriptors(chw, scales):
         for i in range(n):
             for j in range(n):
                 g, s, _ = scene_descriptors(chw[:, i * h:(i + 1) * h, j * w:(j + 1) * w].contiguous())
-                gate.append(g); spec.append(s)
+                gate.append(g)
+                spec.append(s)
     return np.stack(gate), np.stack(spec)
 
 
@@ -89,14 +96,16 @@ def candidate_descriptors(hwc, scales):
     return np.concatenate([g0[None], gate]), np.concatenate([s0[None], spec]), np.concatenate([g0, stats])
 
 
-# ---------------------------------------------------------------- 24-D illuminant features (GPU)
+# ---------------------------------------------------------------- 24-D illuminant features
 CHUNK_ELEMS = 6_000_000    # peak-memory guard: (samples x pixels) handled at once
 
 
 def sobel_magnitude(x):
     b, c, h, w = x.shape
-    sx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=x.device, dtype=x.dtype).view(1, 1, 3, 3)
-    sy = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], device=x.device, dtype=x.dtype).view(1, 1, 3, 3)
+    sx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
+                      device=x.device, dtype=x.dtype).view(1, 1, 3, 3)
+    sy = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]],
+                      device=x.device, dtype=x.dtype).view(1, 1, 3, 3)
     flat = x.reshape(b * c, 1, h, w)
     gx, gy = F.conv2d(flat, sx, padding=1), F.conv2d(flat, sy, padding=1)
     return torch.sqrt(gx * gx + gy * gy + EPS).view(b, c, h, w)
@@ -186,13 +195,14 @@ def _dichromatic_direction(pixels, w, psum, valid, ok):
                 cen = (ch - (ch * wg.unsqueeze(-1)).sum(0)) * wg.unsqueeze(-1).clamp_min(0.0).sqrt()
                 try:
                     fb[i] = torch.linalg.eigh(cen.t() @ cen)[1][:, -1]
-                except Exception:
+                except Exception:      # broad on purpose: how eigh reports non-convergence depends on the backend
                     fb[i] = torch.tensor([1.0, 0.0], device=fb.device, dtype=dtype)
         direction = torch.where(degenerate.unsqueeze(-1), fb, torch.nan_to_num(direction))
         failed = failed & ~degenerate
 
     direction = torch.where(direction[:, :1] < 0, -direction, direction)      # sign convention
-    unit_x = torch.zeros_like(direction); unit_x[:, 0] = 1.0
+    unit_x = torch.zeros_like(direction)
+    unit_x[:, 0] = 1.0
     direction = torch.where(failed.unsqueeze(-1), unit_x, direction)
     return torch.where(ok.unsqueeze(-1), direction, zero)
 

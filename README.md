@@ -77,8 +77,11 @@ cd SAFE-ColorConstancy
 pip install -r requirements.txt     # install the PyTorch build for your CUDA first (pytorch.org)
 ```
 
-Training needs a GPU with about 13 GB free (`SAFE_PIXELS_ON_GPU=0` keeps the 4 GB pixel cache in host memory
-instead: same results, slower). Evaluation and single-image inference also run on the CPU.
+Python 3.9 or newer. Tested: training and inference with Python 3.13 / PyTorch 2.10, inference with Python 3.9 /
+PyTorch 2.8. Training needs a GPU with about 13 GB free and evaluation somewhat more than 4 GB, because the 4 GB
+pixel cache is loaded onto the GPU (`SAFE_PIXELS_ON_GPU=0` memory-maps it from disk instead: same results,
+slower). Evaluation and single-image inference also run on the CPU; CPU evaluation takes about 15 minutes and can
+differ from the GPU numbers by up to about 0.002°.
 
 ## Data
 
@@ -89,6 +92,9 @@ point `POLYU_DIR` at it:
 export POLYU_DIR=/path/to/PolyUv2_Dataset     # data_list.json (keys train, val), demosaiced/<id>.png, gt/<id>.json
 python -m safe.prepare_data                   # writes cache/ (about 4 GB, a few minutes with 12 workers)
 ```
+
+Paths come from environment variables: `POLYU_DIR` (default `data/PolyUv2_Dataset`), `SAFE_CACHE` (default
+`cache/`) and `SAFE_RUNS` (training output, default `runs/`).
 
 ## Evaluate the Released Checkpoints
 
@@ -102,7 +108,8 @@ python -m inference.evaluate --stage 2 --runs checkpoints
 ## Train from Scratch
 
 Three-fold cross-validation, following the training protocol of [CLCC](https://github.com/chang810249/CLCC-CVPR21) (Lo et al.,
-*CLCC: Contrastive Learning for Color Constancy*, CVPR 2021).
+*CLCC: Contrastive Learning for Color Constancy*, CVPR 2021): as in CLCC, the held-out fold is used both to select
+the epoch (best checkpoint, early stopping) and to report the score.
 
 ```bash
 python -m training.prepare_aug                # augmentation caches -> cache/ (about 15 min with 12 workers)
@@ -114,7 +121,10 @@ python -m inference.evaluate --stage 1
 python -m inference.evaluate --stage 2
 ```
 
-About 3 hours in total on one RTX 5090. `--folds` trains a subset of the folds.
+About 3 hours in total on one RTX 5090. `--folds` trains a subset of the folds, `--out DIR` writes to `DIR`
+instead of `runs/s<seed>`. `inference.evaluate --runs` takes a directory of `s<seed>/` run folders or a single run
+folder, and checks that every checkpoint holds the stage and fold its file name says and the seed of its
+`s<seed>` folder.
 
 ## Single Image
 
@@ -124,13 +134,15 @@ python -m inference.infer_image --ckpt checkpoints/s200/stage2_fold0.pt image.pn
 
 ## Reproducibility
 
-`evaluate.py` with the released checkpoints prints the PolyU-v2 numbers of Table 1 of the paper. Retraining
-reproduces the checkpoints bit for bit on the tested setup (RTX 5090, PyTorch 2.10.0+cu128); other hardware or
+`inference.evaluate` with the released checkpoints prints the PolyU-v2 results of SAFE (Stage 1 and full) shown
+on the [project page](https://ntuneillee.github.io/research/safe/). Retraining reproduces the checkpoints bit for
+bit on the tested setup (RTX 5090, PyTorch 2.10.0+cu128); other hardware or
 library versions give seed-level differences.
 
 ## License
 
-Apache-2.0 for the code ([`LICENSE`](LICENSE)). The PolyU Pure Color Dataset V2 keeps its own terms.
+Apache-2.0 for the code and the released checkpoints ([`LICENSE`](LICENSE)). The PolyU Pure Color Dataset V2 keeps
+its own terms.
 
 ## Acknowledgement
 
