@@ -72,8 +72,8 @@ All commands run from the repository root.
 ## Installation
 
 ```bash
-git clone https://github.com/NTUneillee/SAFE.git
-cd SAFE
+git clone https://github.com/NTUneillee/SAFE-ColorConstancy.git
+cd SAFE-ColorConstancy
 pip install -r requirements.txt     # install the PyTorch build for your CUDA first (pytorch.org)
 ```
 
