@@ -1,0 +1,61 @@
+"""Illuminant-rescale augmentation: every training image relit to the illuminant of other training images.
+
+Cache files (written by training/prepare_aug.py into CACHE_DIR), one per held-out fold f:
+  aug_fold{f}.npz   K_AUG variants of fold f's training images: train_idx (n,), scale (K,n,3), illum (K,n,3),
+                    routing (K,n,8), gate (K,n,85,4), spec (K,n,85,2)
+"""
+import random
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from safe.config import CACHE_DIR
+from safe.data import float_tensors
+
+from .config import K_AUG
+
+
+def train_indices(folds, fold):
+    return np.concatenate([f for i, f in enumerate(folds) if i != fold])
+
+
+class AugDraws(torch.utils.data.Dataset):
+    """Training sampler item: (image index, augmentation variant k, or -1 for the original image).
+    The random draws live here, inside the DataLoader workers: which worker serves which batch is part of
+    the random stream (kept so that training reproduces the released checkpoints bit for bit)."""
+
+    def __init__(self, indices, aug_prob, seed):
+        self.indices, self.aug_prob, self.rng = indices, aug_prob, random.Random(seed)
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, i):
+        k = self.rng.randrange(K_AUG) if self.rng.random() < self.aug_prob else -1
+        return int(self.indices[i]), k
+
+
+def load_aug(data, fold):
+    """The augmentation cache of `fold` on data.device."""
+    a = np.load(CACHE_DIR / f'aug_fold{fold}.npz')
+    assert (a['train_idx'] == train_indices(data.folds, fold)).all(), 'augmentation cache does not match the folds'
+    illum = torch.from_numpy(a['illum'].astype(np.float32))
+    target = torch.stack([v / (v.norm() + 1e-9) for v in illum.view(-1, 3)]).view_as(illum)
+    pos = torch.full((len(data.labels_np),), -1, dtype=torch.long)
+    pos[torch.from_numpy(a['train_idx'])] = torch.arange(len(a['train_idx']))
+    return SimpleNamespace(pos=pos.to(data.device), scale=torch.from_numpy(a['scale']).to(data.device),
+                           arrays=float_tensors(data.device, routing=a['routing'], gate=a['gate'], spec=a['spec'],
+                                                illum=illum, target=target))
+
+
+def apply_aug(batch, idx, k, aug):
+    """Replace, in place, the images of `batch` (= data.batch(idx)) whose k >= 0 by variant k of `aug`."""
+    device = batch['px'].device
+    rows = (k >= 0).nonzero().flatten().to(device)
+    if len(rows):
+        ka, pos = k.to(device)[rows], aug.pos[idx.to(device)[rows]]
+        batch['px'][rows] = (batch['px'][rows] * aug.scale[ka, pos].view(-1, 3, 1, 1)).clamp_(0.0, 1.0)
+        for name, v in aug.arrays.items():
+            batch[name][rows] = v[ka, pos]
+    return batch
