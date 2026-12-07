@@ -1,10 +1,12 @@
 """SAFE features.
 
 * `scene_descriptors`  static, fixed-axis descriptors of one image or tile (CPU; cached by prepare_data.py).
-* `illum_features`     the 24-D illuminant features under a colour axis w (batched, differentiable in w; any device).
+* `illum_features`     the 24-D illuminant features under a color axis w (batched, differentiable in w; any device).
 
-Names: LCS = learned color space, the colour axis w.  `routing` = 8-D full-image descriptor, the LCS input;
-`gate` = 4-D descriptor of a candidate, read by the confidence head; `spec` = 2-D specular log-chroma of a candidate.
+Names: LCS = learned color space, the color axis w.  `modulation` = 4-D modulation features of an image or tile
+(the color-blind subset of the scene descriptor in the paper), read by the confidence head; `scene_desc` = 8-D
+scene descriptor of the full image (modulation features + color-aware extension), the LCS input; `specular` =
+2-D specular log-chroma of an image or tile.
 
 Summation order decides the last float bit: the operation order inside both is kept so that training
 reproduces the released checkpoints bit for bit.  Do not "simplify" the arithmetic.
@@ -19,13 +21,13 @@ MIN_VALID = 10             # fewer valid pixels -> neutral output
 TOP_K = 20                 # brightest / darkest pixels averaged
 SAT_THR, DARK_THR = 0.98, 0.02
 ENTROPY_BINS = 32
-SPEC_INTENSITY_THR, SPEC_SATURATION_THR = 0.7, 0.2
+SPECULAR_INTENSITY_THR, SPECULAR_SATURATION_THR = 0.7, 0.2
 
 
 # ---------------------------------------------------------------- static descriptors (CPU)
 def scene_descriptors(chw):
-    """(3,H,W) float32 linear RGB -> gate (4,) = [entropy, PCA ratio, std_r, std_g], specular (2,) =
-    [log R/G, log B/G] of the specular pixels, stats (4,) = [mean_r, mean_g, max_r, max_g]."""
+    """(3,H,W) float32 linear RGB -> modulation (4,) = [entropy, PCA ratio, std_r, std_g], specular (2,) =
+    [log R/G, log B/G] of the specular pixels, color-aware extension (4,) = [mean_r, mean_g, max_r, max_g]."""
     px = chw.permute(1, 2, 0).reshape(-1, 3)
     vp = px[px.sum(-1) > VALID_THR]
     if len(vp) < MIN_VALID:
@@ -43,22 +45,22 @@ def scene_descriptors(chw):
     pca = float(ev[1] / (ev[1] + ev[0] + EPS))
 
     chrom_e = vp[:, :2] / (s + EPS)
-    gate = np.array([entropy, pca, chrom_e[:, 0].std(), chrom_e[:, 1].std()], np.float32)
+    modulation = np.array([entropy, pca, chrom_e[:, 0].std(), chrom_e[:, 1].std()], np.float32)
 
-    mx, mn = vp.max(0).values, vp.mean(0)
-    stats = torch.cat([mn[:2] / (mn.sum() + EPS), mx[:2] / (mx.sum() + EPS)]).numpy()
-    return gate, _specular(vp).numpy(), stats
+    rgb_max, rgb_mean = vp.max(0).values, vp.mean(0)
+    color_aware_desc = torch.cat([rgb_mean[:2] / (rgb_mean.sum() + EPS), rgb_max[:2] / (rgb_max.sum() + EPS)]).numpy()
+    return modulation, _specular(vp).numpy(), color_aware_desc
 
 
-def _log_ratio(a, g):
-    return torch.log(a / (g + EPS) + EPS)
+def _log_ratio(channel, green):
+    return torch.log(channel / (green + EPS) + EPS)
 
 
 def _specular(vp):
     intensity = vp.sum(-1)
     pmax = vp.max(-1).values
     saturation = (pmax - vp.min(-1).values) / (pmax + EPS)
-    mask = (intensity > SPEC_INTENSITY_THR * intensity.max()) & (saturation < SPEC_SATURATION_THR)
+    mask = (intensity > SPECULAR_INTENSITY_THR * intensity.max()) & (saturation < SPECULAR_SATURATION_THR)
     if int(mask.sum()) < 5:      # fallback 1: the least saturated 30% of the brightest 5%
         top = torch.topk(intensity, max(5, int(0.05 * len(intensity)))).indices
         mask = torch.zeros(len(intensity), dtype=torch.bool)
@@ -75,25 +77,27 @@ def to_chw(hwc):
 
 
 def tile_descriptors(chw, scales):
-    """(3,H,W) -> gate (T,4), specular (T,2) of every tile, scale-major, row-major."""
-    gate, spec = [], []
+    """(3,H,W) -> modulation (T,4), specular (T,2) of every tile, scale-major, row-major."""
+    modulation, specular = [], []
     for n in scales:
         h, w = chw.shape[1] // n, chw.shape[2] // n
         for i in range(n):
             for j in range(n):
-                g, s, _ = scene_descriptors(chw[:, i * h:(i + 1) * h, j * w:(j + 1) * w].contiguous())
-                gate.append(g)
-                spec.append(s)
-    return np.stack(gate), np.stack(spec)
+                tile = chw[:, i * h:(i + 1) * h, j * w:(j + 1) * w].contiguous()
+                tile_modulation, tile_specular, _ = scene_descriptors(tile)
+                modulation.append(tile_modulation)
+                specular.append(tile_specular)
+    return np.stack(modulation), np.stack(specular)
 
 
 def candidate_descriptors(hwc, scales):
-    """(H,W,3) float32 -> gate (1+T,4), specular (1+T,2) of the full image (row 0) and its tiles,
-    routing (8,) = full-image gate + stats (the LCS input)."""
+    """(H,W,3) float32 -> modulation (1+T,4), specular (1+T,2) of the full image (row 0) and its tiles,
+    scene_desc (8,) = full-image modulation + color-aware extension (the LCS input)."""
     chw = to_chw(hwc)
-    g0, s0, stats = scene_descriptors(chw)
-    gate, spec = tile_descriptors(chw, scales)
-    return np.concatenate([g0[None], gate]), np.concatenate([s0[None], spec]), np.concatenate([g0, stats])
+    full_modulation, full_specular, color_aware_desc = scene_descriptors(chw)
+    modulation, specular = tile_descriptors(chw, scales)
+    return (np.concatenate([full_modulation[None], modulation]), np.concatenate([full_specular[None], specular]),
+            np.concatenate([full_modulation, color_aware_desc]))
 
 
 # ---------------------------------------------------------------- 24-D illuminant features
@@ -208,8 +212,8 @@ def _dichromatic_direction(pixels, w, psum, valid, ok):
 
 
 def illum_features(images, specular, w):
-    """images (B,3,H,W), specular (B,2), colour axis w (B,3) -> (B,24):
-    [0:8] image chromaticity stats, [8:16] edge chromaticity stats, [16:18] specular,
+    """images (B,3,H,W), specular (B,2), color axis w (B,3) -> (B,24):
+    [0:8] image chromaticity statistics, [8:16] edge chromaticity statistics, [16:18] specular,
     [18:20] image chromaticity std, [20:22] edge chromaticity std, [22:24] dichromatic direction."""
     b, _, h, wd = images.shape
     p = h * wd
@@ -226,8 +230,8 @@ def illum_features(images, specular, w):
         pix, edg = pix_v.contiguous(), edg_v.contiguous()
         pix_s, edg_s = pix.sum(-1), edg.sum(-1)
         wc = w[s:e]               # one slice: its consumers' gradients are summed in creation order
-        o_stats, o_std, valid, ok = _stats(pix, pix_vs, pix_s, wc)
-        e_stats, e_std, _, _ = _stats(edg, edg_vs, edg_s, wc)
-        out[s:e] = torch.cat([o_stats, e_stats, specular[s:e], o_std, e_std,
+        image_stats, image_std, valid, ok = _stats(pix, pix_vs, pix_s, wc)
+        edge_stats, edge_std, _, _ = _stats(edg, edg_vs, edg_s, wc)
+        out[s:e] = torch.cat([image_stats, edge_stats, specular[s:e], image_std, edge_std,
                               _dichromatic_direction(pix, wc, pix_s, valid, ok)], -1)
     return out

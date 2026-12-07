@@ -48,16 +48,17 @@ def _tiles(job):
 
 
 def describe_all(jobs, workers):
-    """-> gate (n,85,4), spec (n,85,2), routing (n,8).  A float sum depends on how torch chunks it across
-    threads: full images use 8 threads (this process), tiles 1 (the pool).  Kept so that the caches, and with
-    them training, reproduce the released checkpoints bit for bit."""
+    """-> modulation (n,85,4), specular (n,85,2), scene_desc (n,8).  A float sum depends on how torch
+    chunks it across threads: full images use 8 threads (this process), tiles 1 (the pool).  Kept so that the
+    caches, and with them training, reproduce the released checkpoints bit for bit."""
     with Pool(workers, _init, (1,)) as pool:
         tiles = pool.map_async(_tiles, jobs, chunksize=16)
         _init(8)
-        g0, s0, stats = map(np.stack, zip(*map(_full, jobs)))
-        gate, spec = map(np.stack, zip(*tiles.get()))
-    return (np.concatenate([g0[:, None], gate], 1), np.concatenate([s0[:, None], spec], 1),
-            np.concatenate([g0, stats], 1))
+        full_modulation, full_specular, color_aware_desc = map(np.stack, zip(*map(_full, jobs)))
+        modulation, specular = map(np.stack, zip(*tiles.get()))
+    return (np.concatenate([full_modulation[:, None], modulation], 1),
+            np.concatenate([full_specular[:, None], specular], 1),
+            np.concatenate([full_modulation, color_aware_desc], 1))
 
 
 def read_meta():
@@ -88,13 +89,13 @@ def build_pixels(meta):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--workers', type=int, default=12, help='worker processes')
-    a = ap.parse_args()
+    args = ap.parse_args()
     meta = read_meta()
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    fp, old_meta = fingerprint(meta), CACHE_DIR / 'meta.npz'
-    if old_meta.exists() or (CACHE_DIR / 'shared.fingerprint').exists():
-        # a cache of the first release has no stamp: its meta.npz tells what it was built from
-        check_stamp('shared', fp, fingerprint(np.load(old_meta)) if old_meta.exists() else None)
+    fp, cached_meta = fingerprint(meta), CACHE_DIR / 'meta.npz'
+    if cached_meta.exists() or (CACHE_DIR / 'shared.fingerprint').exists():
+        # a cache without a stamp (e.g. after an interrupted run): its meta.npz tells what it was built from
+        check_stamp('shared', fp, fingerprint(np.load(cached_meta)) if cached_meta.exists() else None)
     else:   # only a stamp of their own (augmentation caches have one, descriptors.npz never) vouches for the rest
         rest = [f for f in (CACHE_DIR / 'descriptors.npz', *sorted(CACHE_DIR.glob('aug_fold*.npz'))) if f.exists()]
         unknown = [f.name for f in rest if not f.with_suffix('.fingerprint').exists()]
@@ -110,8 +111,8 @@ def main():
     if not (CACHE_DIR / 'descriptors.npz').exists():
         print('descriptors ...', flush=True)
         n = len(np.load(CACHE_DIR / 'meta.npz')['labels'])
-        gate, spec, routing = describe_all([(i, None) for i in range(n)], a.workers)
-        save_npz(CACHE_DIR / 'descriptors.npz', gate=gate, spec=spec, routing=routing)
+        modulation, specular, scene_desc = describe_all([(i, None) for i in range(n)], args.workers)
+        save_npz(CACHE_DIR / 'descriptors.npz', modulation=modulation, specular=specular, scene_desc=scene_desc)
     (CACHE_DIR / 'shared.fingerprint').write_text(fp)
     print('caches ready in', CACHE_DIR)
 

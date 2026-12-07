@@ -24,7 +24,7 @@ def predict(model, data, indices, batch_size=64):
     out = []
     for i in range(0, len(indices), batch_size):
         b = data.batch(torch.as_tensor(indices[i:i + batch_size]))
-        out.append(model(b['px'], b['routing'], b['gate'], b['spec'])['pred'].cpu().numpy())
+        out.append(model(b['px'], b['scene_desc'], b['modulation'], b['specular'])['pred'].cpu().numpy())
     return np.concatenate(out)
 
 
@@ -80,11 +80,12 @@ def main():
     ap.add_argument('--stage', type=int, choices=(1, 2), default=2, help='which stage\'s checkpoints (default 2)')
     ap.add_argument('--runs', type=Path, default=RUNS_DIR,
                     help='directory of s<seed>/ run directories, or one run directory (default runs/)')
-    a = ap.parse_args()
-    runs = find_runs(a.runs, a.stage)      # found and checked before the 4 GB cache is loaded
+    args = ap.parse_args()
+    runs = find_runs(args.runs, args.stage)      # found and checked before the 4 GB cache is loaded
     if not runs:
-        raise SystemExit(f'no stage{a.stage}_fold0..{N_FOLDS - 1}.pt in {a.runs} or in an s<seed>/ sub-directory of it')
-    seeds = [run_seed(ckpts, a.stage) for ckpts in runs]
+        raise SystemExit(f'no stage{args.stage}_fold0..{N_FOLDS - 1}.pt in {args.runs} '
+                         'or in an s<seed>/ sub-directory of it')
+    seeds = [run_seed(ckpts, args.stage) for ckpts in runs]
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     data = PolyU(device)
     rows = []
@@ -94,7 +95,7 @@ def main():
         preds = cross_validate(models, data)
         rows.append((seed, five_metrics(angular_error(preds, data.labels_np))))
         print(f'seed {seed}: {len(preds)} images in {time.time() - t0:.1f}s', flush=True)
-    print(f'\nPolyU-v2, SAFE stage {a.stage}, 3-fold cross-validation (degrees)')
+    print(f'\nPolyU-v2, SAFE stage {args.stage}, 3-fold cross-validation (degrees)')
     print('epoch selection and scoring both use the held-out fold (CLCC protocol)')
     print_table(rows)
 

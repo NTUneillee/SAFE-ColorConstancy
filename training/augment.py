@@ -2,7 +2,7 @@
 
 Cache files (written by training/prepare_aug.py into CACHE_DIR), one per held-out fold f:
   aug_fold{f}.npz   K_AUG variants of fold f's training images: train_idx (n,), scale (K,n,3), illum (K,n,3),
-                    routing (K,n,8), gate (K,n,85,4), spec (K,n,85,2)
+                    scene_desc (K,n,8), modulation (K,n,85,4), specular (K,n,85,2) (safe/features.py)
   aug_fold{f}.fingerprint   the dataset it was built from (safe/data.py)
 """
 import random
@@ -43,15 +43,16 @@ def load_aug(data, fold):
     if not (CACHE_DIR / f'aug_fold{fold}.npz').exists():
         raise SystemExit(f'aug_fold{fold}.npz not found in {CACHE_DIR}: run `python -m training.prepare_aug`')
     check_stamp(f'aug_fold{fold}', data.fingerprint)
-    a = np.load(CACHE_DIR / f'aug_fold{fold}.npz')
-    assert (a['train_idx'] == train_indices(data.folds, fold)).all(), 'augmentation cache does not match the folds'
-    illum = torch.from_numpy(a['illum'].astype(np.float32))
+    cache = np.load(CACHE_DIR / f'aug_fold{fold}.npz')
+    assert (cache['train_idx'] == train_indices(data.folds, fold)).all(), 'augmentation cache does not match the folds'
+    illum = torch.from_numpy(cache['illum'].astype(np.float32))
     # norm-normalised here, sum-normalised in train.py: the angular loss ignores scale; both kept for bit-exactness
     target = torch.stack([v / (v.norm() + 1e-9) for v in illum.view(-1, 3)]).view_as(illum)
     pos = torch.full((len(data.labels_np),), -1, dtype=torch.long)
-    pos[torch.from_numpy(a['train_idx'])] = torch.arange(len(a['train_idx']))
-    return SimpleNamespace(pos=pos.to(data.device), scale=torch.from_numpy(a['scale']).to(data.device),
-                           arrays=float_tensors(data.device, routing=a['routing'], gate=a['gate'], spec=a['spec'],
+    pos[torch.from_numpy(cache['train_idx'])] = torch.arange(len(cache['train_idx']))
+    return SimpleNamespace(pos=pos.to(data.device), scale=torch.from_numpy(cache['scale']).to(data.device),
+                           arrays=float_tensors(data.device, scene_desc=cache['scene_desc'],
+                                                modulation=cache['modulation'], specular=cache['specular'],
                                                 illum=illum, target=target))
 
 

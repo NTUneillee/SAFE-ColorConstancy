@@ -3,7 +3,8 @@
     python -m training.prepare_aug [--workers 12]     # after safe/prepare_data.py; about 15 minutes with 12 workers
 
 Every training image is relit to the illuminant of a random training image of the same fold, K_AUG times.
-Existing cache files are kept; delete one to rebuild it.  A cache built from another dataset is refused, not replaced.
+Existing cache files are kept; delete one to rebuild it.  A cache built from another dataset, or without a
+fingerprint, is refused, not replaced.
 Disk: about 45 MB.
 """
 import argparse
@@ -21,7 +22,7 @@ from .config import AUG_CACHE_SEED, K_AUG
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--workers', type=int, default=12, help='worker processes')
-    a = ap.parse_args()
+    args = ap.parse_args()
     if not all((CACHE_DIR / f).exists() for f in ('meta.npz', 'pixels_512.npy')):
         raise SystemExit(f'cache not found in {CACHE_DIR}: run `python -m safe.prepare_data` first')
     meta = np.load(CACHE_DIR / 'meta.npz')
@@ -40,10 +41,11 @@ def main():
         print(f'augmentation fold {fold} ...', flush=True)
         scale = illum / (labels[train_idx] + 1e-9)
         jobs = [(int(train_idx[i]), scale[k, i]) for k in range(K_AUG) for i in range(n)]
-        gate, spec, routing = describe_all(jobs, a.workers)
+        modulation, specular, scene_desc = describe_all(jobs, args.workers)
         save_npz(out, train_idx=train_idx.astype(np.int64), scale=scale, illum=illum,
-                 routing=routing.reshape(K_AUG, n, -1), gate=gate.reshape(K_AUG, n, *gate.shape[1:]),
-                 spec=spec.reshape(K_AUG, n, *spec.shape[1:]))
+                 scene_desc=scene_desc.reshape(K_AUG, n, -1),
+                 modulation=modulation.reshape(K_AUG, n, *modulation.shape[1:]),
+                 specular=specular.reshape(K_AUG, n, *specular.shape[1:]))
         (CACHE_DIR / f'aug_fold{fold}.fingerprint').write_text(fp)
     print('augmentation caches ready in', CACHE_DIR)
 

@@ -56,7 +56,7 @@ def loss_fn(model, out, batch, hp):
     if 'consistency_weight' in hp:      # Stage 2: consistency of w under multiplicative pixel noise
         px = batch['px']
         noisy = (px * (1.0 + torch.randn_like(px) * hp['consistency_noise_std'])).clamp_min(0.0)
-        loss = loss + hp['consistency_weight'] * F.mse_loss(out['w'], model.lcs(batch['routing'], noisy))
+        loss = loss + hp['consistency_weight'] * F.mse_loss(out['w'], model.lcs(batch['scene_desc'], noisy))
     return loss
 
 
@@ -68,7 +68,7 @@ def param_groups(model):
            *model.output.parameters()]
     if model.stage == 1:
         net = [model.refine_alpha, *net, *model.refine.parameters()]
-    return (net + [model.conf_logT, *model.conf.parameters()], list(model.lcs.parameters()),
+    return (net + [model.conf_log_temperature, *model.conf.parameters()], list(model.lcs.parameters()),
             [model.srm_theta, model.srm_b, model.srm_a])
 
 
@@ -78,7 +78,7 @@ def validate(model, data, loader):
     errs = []
     for idx in loader:
         b = data.batch(idx)
-        pred = model(b['px'], b['routing'], b['gate'], b['spec'])['pred']
+        pred = model(b['px'], b['scene_desc'], b['modulation'], b['specular'])['pred']
         errs.append(angular_error_torch(pred, b['illum']).cpu().numpy())
     return float(np.mean(np.concatenate(errs).astype(np.float64)))
 
@@ -89,15 +89,15 @@ def train_fold(stage, seed, fold, data, out_dir, max_epochs):
     aug = load_aug(data, fold)
     seed_everything(seed + fold)
     model = SAFE(stage, hp['dropout']).to(device)
-    if stage == 2:      # Stage-1 estimator, confidence head and SRM; the new LCS starts from the Stage-1 global axis
+    if stage == 2:      # Stage-1 estimator, confidence head and SRM; LCS predictor prior = Stage-1 global logits
         s1 = torch.load(out_dir / f'stage1_fold{fold}.pt', map_location=device, weights_only=True)['state_dict']
         kept = {k: v for k, v in s1.items() if not k.startswith(('refine', 'lcs.'))}
         missing, unexpected = model.load_state_dict(kept, strict=False)
         assert not unexpected and all(k.startswith('lcs.') for k in missing), (missing, unexpected)
         with torch.no_grad():
-            model.lcs.global_logits.copy_(s1['lcs.raw_logits_global'])
+            model.lcs.global_logits.copy_(s1['lcs.global_logits'])
 
-    # The DataLoaders only deliver indices (pixels live in `data`).  Their worker layout is part of the random
+    # The DataLoaders only deliver indices (the pixels are held in `data`).  Their worker layout is part of the random
     # stream: kept so that training reproduces the released checkpoints bit for bit.
     workers = dict(num_workers=hp['workers'], persistent_workers=stage == 1)
     draws = AugDraws(train_indices(data.folds, fold), hp['aug_prob'], seed + fold * 1000 + hp['aug_seed_offset'])
@@ -118,11 +118,12 @@ def train_fold(stage, seed, fold, data, out_dir, max_epochs):
         for epoch in range(1, max_epochs + 1):
             model.train()
             warmup = epoch <= hp['srm_warmup']      # SRM stays at identity while the estimator forms
-            model.srm_live = not warmup
+            model.srm_track_stats = not warmup
             for idx, k in train_loader:
                 batch = apply_aug(data.batch(idx), idx, k, aug)
                 opt.zero_grad()
-                loss = loss_fn(model, model(batch['px'], batch['routing'], batch['gate'], batch['spec']), batch, hp)
+                loss = loss_fn(model, model(batch['px'], batch['scene_desc'], batch['modulation'],
+                                            batch['specular']), batch, hp)
                 loss.backward()
                 if warmup:
                     for p in srm:
@@ -169,18 +170,18 @@ def main():
                     help='held-out folds to train, comma-separated (default 0,1,2)')
     ap.add_argument('--out', type=Path, default=None, help='run directory (default runs/s<seed>)')
     ap.add_argument('--max-epochs', type=int, default=MAX_EPOCHS, help='smaller values are for smoke tests only')
-    a = ap.parse_args()
-    if a.max_epochs < 1:
+    args = ap.parse_args()
+    if args.max_epochs < 1:
         ap.error('--max-epochs must be at least 1')
-    out_dir = a.out or RUNS_DIR / f's{a.seed}'
-    for fold in a.folds if a.stage == 2 else ():      # before the 4 GB cache is loaded and anything is written
+    out_dir = args.out or RUNS_DIR / f's{args.seed}'
+    for fold in args.folds if args.stage == 2 else ():      # before the 4 GB cache is loaded and anything is written
         path = out_dir / f'stage1_fold{fold}.pt'
         if not path.exists():
             raise SystemExit(f'Stage 2 starts from {path}, which does not exist: train Stage 1 first')
         ck = torch.load(path, map_location='cpu', weights_only=True)
-        if (ck['stage'], ck['seed'], ck['fold']) != (1, a.seed, fold):
+        if (ck['stage'], ck['seed'], ck['fold']) != (1, args.seed, fold):
             raise SystemExit(f'{path} holds the stage {ck["stage"]} seed {ck["seed"]} fold {ck["fold"]} model, '
-                             f'expected stage 1 seed {a.seed} fold {fold}')
+                             f'expected stage 1 seed {args.seed} fold {fold}')
     out_dir.mkdir(parents=True, exist_ok=True)
     data = PolyU(torch.device('cuda' if torch.cuda.is_available() else 'cpu'))
     # training-only arrays: validation label and loss target (row by row: a vectorised division rounds differently).
@@ -188,8 +189,8 @@ def main():
     labels = torch.from_numpy(data.labels_np)
     target = torch.stack([v / (v.sum() + 1e-9) for v in labels])
     data.arrays.update(float_tensors(data.device, illum=labels, target=target))
-    for fold in a.folds:
-        train_fold(a.stage, a.seed, fold, data, out_dir, a.max_epochs)
+    for fold in args.folds:
+        train_fold(args.stage, args.seed, fold, data, out_dir, args.max_epochs)
 
 
 if __name__ == '__main__':

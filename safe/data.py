@@ -3,7 +3,7 @@
 Cache files (written by safe/prepare_data.py into CACHE_DIR):
   pixels_512.npy    (N,512,512,3) float32 linear RGB in [0,1]
   meta.npz          ids (N,), labels (N,3) ground-truth illuminants, fold_0 / fold_1 / fold_2 image indices
-  descriptors.npz   gate (N,85,4), spec (N,85,2) per candidate, routing (N,8)
+  descriptors.npz   modulation (N,85,4), specular (N,85,2) per candidate, scene_desc (N,8) (safe/features.py)
   *.fingerprint     which dataset a cache was built from (see `fingerprint`)
 """
 import hashlib
@@ -33,23 +33,27 @@ CACHE_VERSION = 1          # part of the fingerprint: bump when the same dataset
 
 def fingerprint(meta):
     """Identity of the dataset behind a cache: CACHE_VERSION + ordered image ids, labels and folds (meta.npz fields).
-    shortcut: image bytes are not hashed, an image changed under an unchanged id goes unnoticed; delete the cache
-    by hand then, or hash the files here if that ever matters."""
+    Image bytes are not hashed: an image replaced under an unchanged id goes unnoticed; delete the cache by hand
+    in that case."""
     h = hashlib.sha256(str(CACHE_VERSION).encode())
     for k in ('ids', 'labels', *(f'fold_{f}' for f in range(N_FOLDS))):
-        a = np.ascontiguousarray(meta[k])
-        h.update(f'{k} {a.dtype} {a.shape}'.encode() + a.tobytes())
+        arr = np.ascontiguousarray(meta[k])
+        h.update(f'{k} {arr.dtype} {arr.shape}'.encode() + arr.tobytes())
     return h.hexdigest()
 
 
-def check_stamp(name, fp, unstamped=None):
-    """Exit if cache `name` was built from another dataset than `fp`.  Nothing is ever deleted here.
-    A cache without a stamp (first release) is accepted, unless the caller knows its fingerprint (`unstamped`)."""
+def check_stamp(name, fp, unstamped_fp=None):
+    """Exit unless cache `name` was built from the dataset with fingerprint `fp`, as its stamp file says or, for a
+    cache without a stamp, as `unstamped_fp` (a fingerprint the caller computed for it) says.  A cache with neither
+    is refused.  Nothing is ever deleted here."""
     stamp = CACHE_DIR / f'{name}.fingerprint'
-    if (stamp.read_text() if stamp.exists() else unstamped) not in (None, fp):
+    found = stamp.read_text() if stamp.exists() else unstamped_fp
+    if found != fp:
         files = 'pixels_512.npy meta.npz descriptors.npz shared.fingerprint' if name == 'shared' else \
             f'{name}.npz {name}.fingerprint'
-        raise SystemExit(f'the {name} cache in {CACHE_DIR} was built from a different dataset (fingerprint mismatch): '
+        problem = 'has no fingerprint, so its origin is unknown' if found is None else \
+            'was built from a different dataset (fingerprint mismatch)'
+        raise SystemExit(f'the {name} cache in {CACHE_DIR} {problem}: '
                          f'delete {files} there or set SAFE_CACHE to an empty directory, then rerun')
 
 
@@ -79,10 +83,12 @@ class PolyU:
         pix = CACHE_DIR / 'pixels_512.npy'
         self.pixels = torch.from_numpy(np.load(pix)).to(device) if PIXELS_ON_GPU else np.load(pix, mmap_mode='r')
         d = np.load(CACHE_DIR / 'descriptors.npz')
-        self.arrays = float_tensors(device, routing=d['routing'], gate=d['gate'], spec=d['spec'])
+        self.arrays = float_tensors(device, scene_desc=d['scene_desc'], modulation=d['modulation'],
+                                    specular=d['specular'])
 
     def batch(self, idx):
-        """idx (B,) image indices -> dict(px (B,3,H,W), routing, gate, spec); training adds illum, target."""
+        """idx (B,) image indices -> dict(px (B,3,H,W), scene_desc, modulation, specular); training adds
+        illum, target."""
         px = (self.pixels[idx.to(self.device)] if PIXELS_ON_GPU else
               torch.from_numpy(self.pixels[idx.numpy()]).to(self.device))
         idx = idx.to(self.device)

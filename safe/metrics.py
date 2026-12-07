@@ -1,4 +1,4 @@
-"""Angular error and the five standard colour-constancy metrics."""
+"""Angular error and the five standard color-constancy metrics."""
 import numpy as np
 
 
