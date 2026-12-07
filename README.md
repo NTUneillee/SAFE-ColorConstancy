@@ -22,7 +22,7 @@
 </h3>
 
 <p align="center">
-  <img src="assets/teaser.webp" width="100%" alt="SAFE color correction comparison on a pure-color scene">
+  <img src="assets/safe-architecture.png" width="100%" alt="Figure 2. SAFE learns RGB weights, estimates a white point for each region, and combines the estimates using scene evidence and confidence pooling.">
 </p>
 
 **TL;DR** SAFE estimates the illuminant from regional white points, even when a single surface color dominates the image.
