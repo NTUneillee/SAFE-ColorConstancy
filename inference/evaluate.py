@@ -3,9 +3,13 @@
     python -m inference.evaluate --stage 2 --runs checkpoints     # five metrics per seed and their mean
 
 --runs is a directory of s<seed>/ run directories (default runs/) or one run directory (training/train.py --out).
+Only sub-directories named exactly s<seed> are scored, one per seed (others, such as s200_backup, are skipped).
+Every checkpoint must hold the stage, fold and seed its path names, and record as its held-out images (heldout_ids)
+exactly the images of its fold in the cache.
 The held-out fold also selected each model's epoch during training (training/train.py).
 """
 import argparse
+import re
 import time
 from pathlib import Path
 
@@ -46,14 +50,28 @@ def print_table(rows):
     print(f'{"mean":>10}' + ''.join(f'{mean[k]:>10.4f}' for k in METRICS) + f'   (seed{"s" * (len(rows) > 1)} {seeds})')
 
 
+def dir_seed(d):
+    """The seed of a run directory named s<seed>, else None."""
+    m = re.fullmatch(r's(\d+)', d.name)
+    return int(m[1]) if m else None
+
+
 def find_runs(runs, stage):
-    """-> [checkpoints of folds 0, 1, 2] of `runs` itself if it holds them, else of each complete s<seed>/ in it."""
+    """-> [checkpoints of folds 0, 1, 2] of `runs` itself if it holds them, else of each complete s<seed>/ in it.
+    Exits if two of those directories give the same seed."""
     def ckpts(d):
         return [d / f'stage{stage}_fold{f}.pt' for f in range(N_FOLDS)]
     if all(p.exists() for p in ckpts(runs)):
         return [ckpts(runs)]
-    found = []
-    for d in sorted(d for d in runs.glob('s[0-9]*') if d.is_dir()):
+    found, seen = [], {}
+    for d in sorted(d for d in runs.glob('*') if d.is_dir()):
+        seed = dir_seed(d)
+        if seed is None:
+            print(f'skipping {d.name}: not named s<seed>', flush=True)
+            continue
+        if seed in seen:
+            raise SystemExit(f'{seen[seed]} and {d.name} in {runs} are both seed {seed}: keep one of them')
+        seen[seed] = d.name
         missing = [p.name for p in ckpts(d) if not p.exists()]
         if missing:
             print(f'skipping {d.name}: missing {", ".join(missing)}', flush=True)
@@ -66,8 +84,9 @@ def run_seed(ckpts, stage):
     """The seed of a run.  Exits unless file f holds the stage's fold-f model, all of one seed (that of the
     directory, if it is named s<seed>)."""
     meta = [torch.load(p, map_location='cpu', weights_only=True) for p in ckpts]
-    name = ckpts[0].parent.absolute().name
-    seed = int(name[1:]) if name[:1] == 's' and name[1:].isdigit() else meta[0]['seed']
+    seed = dir_seed(ckpts[0].parent.absolute())
+    if seed is None:
+        seed = meta[0]['seed']
     for f, (p, m) in enumerate(zip(ckpts, meta)):
         if (m['stage'], m['seed'], m['fold']) != (stage, seed, f):
             raise SystemExit(f'{p} holds the stage {m["stage"]} seed {m["seed"]} fold {m["fold"]} model, '
@@ -90,7 +109,7 @@ def main():
     data = PolyU(device)
     rows = []
     for seed, ckpts in zip(seeds, runs):
-        models = [load_checkpoint(p, device) for p in ckpts]
+        models = [load_checkpoint(p, device, data.heldout_ids(f)) for f, p in enumerate(ckpts)]
         t0 = time.time()
         preds = cross_validate(models, data)
         rows.append((seed, five_metrics(angular_error(preds, data.labels_np))))

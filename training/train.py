@@ -8,6 +8,8 @@ Color Constancy", CVPR 2021; https://github.com/chang810249/CLCC-CVPR21).
 Each epoch is validated on the held-out fold; the best epoch is kept and training stops after PATIENCE
 epochs without a > 0.01 degree improvement.  The held-out fold therefore both selects the epoch and scores the
 model (inference/evaluate.py): there is no separate validation split in this protocol.
+Every checkpoint records the ids of its held-out images (heldout_ids); Stage 2 and inference/evaluate.py refuse a
+checkpoint whose held-out images are not the cache's images of its fold.
 """
 import argparse
 import json
@@ -24,7 +26,7 @@ from torch.utils.data import DataLoader
 
 from safe.config import N_FOLDS, RUNS_DIR
 from safe.data import PolyU, float_tensors
-from safe.model import SAFE
+from safe.model import SAFE, check_heldout, check_keys
 
 from .augment import AugDraws, apply_aug, load_aug, train_indices
 from .config import AUX_WEIGHT, BETAS, ENTROPY_WEIGHT, MAX_EPOCHS, PATIENCE, SRM_CLIP, STAGE
@@ -90,10 +92,12 @@ def train_fold(stage, seed, fold, data, out_dir, max_epochs):
     seed_everything(seed + fold)
     model = SAFE(stage, hp['dropout']).to(device)
     if stage == 2:      # Stage-1 estimator, confidence head and SRM; LCS predictor prior = Stage-1 global logits
-        s1 = torch.load(out_dir / f'stage1_fold{fold}.pt', map_location=device, weights_only=True)['state_dict']
+        path = out_dir / f'stage1_fold{fold}.pt'
+        s1 = torch.load(path, map_location=device, weights_only=True)['state_dict']
         kept = {k: v for k, v in s1.items() if not k.startswith(('refine', 'lcs.'))}
         missing, unexpected = model.load_state_dict(kept, strict=False)
-        assert not unexpected and all(k.startswith('lcs.') for k in missing), (missing, unexpected)
+        missing = [k for k in missing if not k.startswith('lcs.')] + [k for k in ['lcs.global_logits'] if k not in s1]
+        check_keys(path, 1, missing, unexpected)
         with torch.no_grad():
             model.lcs.global_logits.copy_(s1['lcs.global_logits'])
 
@@ -147,8 +151,8 @@ def train_fold(stage, seed, fold, data, out_dir, max_epochs):
                 print(f'  stage {stage} seed {seed} fold {fold}: {line}', flush=True)
             if bad >= PATIENCE:
                 break
-    torch.save(dict(stage=stage, seed=seed, fold=fold, val=best, epoch=best_epoch, state_dict=best_state),
-               out_dir / f'stage{stage}_fold{fold}.pt')
+    torch.save(dict(stage=stage, seed=seed, fold=fold, val=best, epoch=best_epoch, heldout_ids=data.heldout_ids(fold),
+                    state_dict=best_state), out_dir / f'stage{stage}_fold{fold}.pt')
     print(f'stage {stage} seed {seed} fold {fold}: best {best:.4f} deg @ epoch {best_epoch} of {epoch} '
           f'({(time.time() - t0) / 60:.1f} min)', flush=True)
 
@@ -174,16 +178,19 @@ def main():
     if args.max_epochs < 1:
         ap.error('--max-epochs must be at least 1')
     out_dir = args.out or RUNS_DIR / f's{args.seed}'
+    stage1 = {}
     for fold in args.folds if args.stage == 2 else ():      # before the 4 GB cache is loaded and anything is written
         path = out_dir / f'stage1_fold{fold}.pt'
         if not path.exists():
             raise SystemExit(f'Stage 2 starts from {path}, which does not exist: train Stage 1 first')
-        ck = torch.load(path, map_location='cpu', weights_only=True)
+        ck = stage1[path] = torch.load(path, map_location='cpu', weights_only=True)
         if (ck['stage'], ck['seed'], ck['fold']) != (1, args.seed, fold):
             raise SystemExit(f'{path} holds the stage {ck["stage"]} seed {ck["seed"]} fold {ck["fold"]} model, '
                              f'expected stage 1 seed {args.seed} fold {fold}')
     out_dir.mkdir(parents=True, exist_ok=True)
     data = PolyU(torch.device('cuda' if torch.cuda.is_available() else 'cpu'))
+    for path, ck in stage1.items():      # and their held-out images, before any fold is trained
+        check_heldout(path, ck, data.heldout_ids(ck['fold']))
     # training-only arrays: validation label and loss target (row by row: a vectorised division rounds differently).
     # The target is sum-normalised here, norm-normalised in augment.py: the angular loss ignores scale; both kept.
     labels = torch.from_numpy(data.labels_np)

@@ -3,8 +3,8 @@
     python -m training.prepare_aug [--workers 12]     # after safe/prepare_data.py; about 15 minutes with 12 workers
 
 Every training image is relit to the illuminant of a random training image of the same fold, K_AUG times.
-Existing cache files are kept; delete one to rebuild it.  A cache built from another dataset, or without a
-fingerprint, is refused, not replaced.
+Existing cache files are kept; delete one to rebuild it.  A cache built from another dataset or by an earlier
+version of this code, or without a fingerprint, is refused, not replaced.
 Disk: about 45 MB.
 """
 import argparse

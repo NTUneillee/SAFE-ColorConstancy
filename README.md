@@ -123,8 +123,10 @@ python -m inference.evaluate --stage 2
 
 About 3 hours in total on one RTX 5090. `--folds` trains a subset of the folds, `--out DIR` writes to `DIR`
 instead of `runs/s<seed>`. `inference.evaluate --runs` takes a directory of `s<seed>/` run folders or a single run
-folder, and checks that every checkpoint holds the stage and fold its file name says and the seed of its
-`s<seed>` folder.
+folder. It scores only folders named exactly `s<seed>` (it skips others, such as `s200_backup`, and stops if two
+folders give the same seed). It checks that every checkpoint holds the stage and fold its file name says and the
+seed of its `s<seed>` folder, and that it held out in training exactly the images of its fold in the cache
+(`heldout_ids`, recorded by `training.train`).
 
 ## Single Image
 

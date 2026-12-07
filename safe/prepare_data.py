@@ -5,13 +5,16 @@
 Dataset layout: data_list.json (train / val id lists), demosaiced/<id>.png, gt/<id>.json (white_point).
 Cache layout: safe/data.py.
 Existing cache files are kept; delete one to rebuild it (pixels_512.npy and meta.npz are rebuilt together when
-either is missing).  If the caches were built from another dataset (other image ids, labels or folds), or nothing
+either is missing).  pixels_512.npy appears only once every image is in it, then shared.fingerprint and meta.npz: a
+rerun continues after the last complete step.  A missing or unreadable image stops the build.  If the caches were
+built from another dataset (other image ids, labels or folds) or by an earlier version of this code, or nothing
 tells what they were built from, the script exits and names the files to delete; it deletes none itself.
 Disk: 4.0 GB.  A few minutes with 12 workers.
 Training also needs the augmentation caches: training/prepare_aug.py.
 """
 import argparse
 import json
+import os
 from multiprocessing import Pool
 
 import numpy as np
@@ -76,13 +79,21 @@ def read_meta():
     return dict(ids=np.asarray(ids), labels=labels, **folds)
 
 
-def build_pixels(meta):
-    (CACHE_DIR / 'pixels_512.npy').unlink(missing_ok=True)      # a symlink is replaced, not written through
-    pixels = np.lib.format.open_memmap(CACHE_DIR / 'pixels_512.npy', mode='w+', dtype=np.float32,
-                                       shape=(len(meta['ids']), SIZE, SIZE, 3))
+def build_pixels(meta, fp):
+    """pixels_512.npy, shared.fingerprint (= fp), meta.npz.  The pixels are written to a temporary file that becomes
+    pixels_512.npy only once every image is in it: the two files exist together only after a complete build."""
+    path, tmp = CACHE_DIR / 'pixels_512.npy', CACHE_DIR / 'tmp_pixels_512.npy'
+    path.unlink(missing_ok=True)      # a symlink is replaced, not written through; never two pixel arrays on disk
+    pixels = np.lib.format.open_memmap(tmp, mode='w+', dtype=np.float32, shape=(len(meta['ids']), SIZE, SIZE, 3))
     for i, name in enumerate(meta['ids']):
-        pixels[i] = load_image(DATASET_DIR / 'demosaiced' / f'{name}.png')
+        try:
+            pixels[i] = load_image(DATASET_DIR / 'demosaiced' / f'{name}.png')
+        except (OSError, ValueError) as e:      # missing, unreadable or unsupported image: its path, no traceback
+            raise SystemExit(e)
     pixels.flush()
+    del pixels
+    os.replace(tmp, path)
+    (CACHE_DIR / 'shared.fingerprint').write_text(fp)      # before meta.npz, which therefore never lacks it
     save_npz(CACHE_DIR / 'meta.npz', **meta)
 
 
@@ -92,10 +103,9 @@ def main():
     args = ap.parse_args()
     meta = read_meta()
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    fp, cached_meta = fingerprint(meta), CACHE_DIR / 'meta.npz'
-    if cached_meta.exists() or (CACHE_DIR / 'shared.fingerprint').exists():
-        # a cache without a stamp (e.g. after an interrupted run): its meta.npz tells what it was built from
-        check_stamp('shared', fp, fingerprint(np.load(cached_meta)) if cached_meta.exists() else None)
+    fp = fingerprint(meta)
+    if (CACHE_DIR / 'meta.npz').exists() or (CACHE_DIR / 'shared.fingerprint').exists():
+        check_stamp('shared', fp)      # this code writes the stamp before meta.npz (build_pixels)
     else:   # only a stamp of their own (augmentation caches have one, descriptors.npz never) vouches for the rest
         rest = [f for f in (CACHE_DIR / 'descriptors.npz', *sorted(CACHE_DIR.glob('aug_fold*.npz'))) if f.exists()]
         unknown = [f.name for f in rest if not f.with_suffix('.fingerprint').exists()]
@@ -105,9 +115,10 @@ def main():
                              'then rerun')
         for f in rest:
             check_stamp(f.stem, fp)
+    (CACHE_DIR / 'tmp_pixels_512.npy').unlink(missing_ok=True)      # left by an interrupted run
     if not ((CACHE_DIR / 'pixels_512.npy').exists() and (CACHE_DIR / 'meta.npz').exists()):
         print('pixels + meta ...', flush=True)
-        build_pixels(meta)
+        build_pixels(meta, fp)
     if not (CACHE_DIR / 'descriptors.npz').exists():
         print('descriptors ...', flush=True)
         n = len(np.load(CACHE_DIR / 'meta.npz')['labels'])

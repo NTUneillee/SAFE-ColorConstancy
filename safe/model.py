@@ -3,7 +3,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .config import HIDDEN, LAYERS, LCS_TAU, SCALES, SRM_RADII, SRM_STRIDE
+from .config import CACHE_DIR, HIDDEN, LAYERS, LCS_TAU, SCALES, SRM_RADII, SRM_STRIDE
 from .features import illum_features
 
 
@@ -259,9 +259,34 @@ class SAFE(nn.Module):
         self.srm_num_updates += 1
 
 
-def load_checkpoint(path, device):
-    """A checkpoint written by training/train.py -> SAFE model in eval mode."""
+def check_heldout(path, ck, ids):
+    """Exit unless checkpoint `ck`, read from `path`, records exactly the images `ids` (its fold of the cache) as held
+    out in training: otherwise its model may have been trained on images it is about to be scored on."""
+    if 'heldout_ids' not in ck:
+        raise SystemExit(f'{path} does not record its held-out images (written by an earlier version of this code): '
+                         'use the checkpoints shipped with this version, or retrain')
+    if set(ck['heldout_ids']) != set(ids):
+        raise SystemExit(f'{path} held out other images than fold {ck["fold"]} of the cache in {CACHE_DIR}: it was '
+                         'trained with a cache of another dataset or image order')
+
+
+def check_keys(path, stage, missing, unexpected):
+    """Exit, in one line, if the state_dict of checkpoint `path` left keys of this version's stage-`stage` model
+    `missing` or had `unexpected` ones."""
+    def few(keys, kind):
+        listed = ', '.join(keys[:3]) + (', ...' if len(keys) > 3 else '')
+        return f'{kind} keys ({len(keys)})' + (f': {listed}' if keys else '')
+    if missing or unexpected:
+        raise SystemExit(f"{path} does not match this version's stage-{stage} model ({few(missing, 'missing')}; "
+                         f"{few(unexpected, 'unexpected')}): use the checkpoints shipped with this version")
+
+
+def load_checkpoint(path, device, heldout_ids=None):
+    """A checkpoint written by training/train.py -> SAFE model in eval mode.  With `heldout_ids` (the images the model
+    will be scored on), exits unless the checkpoint held out exactly those images (check_heldout)."""
     ck = torch.load(path, map_location='cpu', weights_only=True)
+    if heldout_ids is not None:
+        check_heldout(path, ck, heldout_ids)
     model = SAFE(ck['stage'])
-    model.load_state_dict(ck['state_dict'])
+    check_keys(path, ck['stage'], *model.load_state_dict(ck['state_dict'], strict=False))
     return model.to(device).eval()
