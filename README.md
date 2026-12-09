@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.webp" width="480" alt="SAFE logo">
+  <img src="assets/logo.webp" width="233" alt="SAFE logo">
 </p>
 
 <h1 align="center">
